@@ -43,6 +43,8 @@ services:
         sync: false
       - key: GEMINI_API_KEY
         sync: false
+      - key: HF_API_KEY
+        sync: false
       # ASOSIY servisdagi DATABASE_URL nusxasi (boshqa baza bo'lmasin!).
       - key: DATABASE_URL
         sync: false
@@ -54,3 +56,5 @@ services:
         value: "1"
       - key: KEEP_ALIVE_SEC
         value: "600"
+      - key: ADMIN_LOCK_CONFIRM_SEC
+        value: "45"

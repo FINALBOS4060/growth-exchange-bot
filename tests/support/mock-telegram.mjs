@@ -193,7 +193,7 @@ http
         }, hold);
       }
       if (method === "sendMessage" || method === "sendPhoto") {
-        fs.appendFileSync(OUT, JSON.stringify({ at: Date.now(), method, chat: p.chat_id, text: p.text || p.caption || "", kb: p.reply_markup || null }) + "\n");
+        fs.appendFileSync(OUT, JSON.stringify({ at: Date.now(), method, chat: p.chat_id, text: p.text || p.caption || "", photo: p.photo || "", kb: p.reply_markup || null }) + "\n");
         return reply(res, { ok: true, result: { message_id: 1 } });
       }
       if (method === "answerCallbackQuery" || method === "deleteWebhook" || method === "setMyCommands") return reply(res, { ok: true, result: true });

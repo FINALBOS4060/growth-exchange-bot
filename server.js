@@ -5960,6 +5960,9 @@ function moderationScan(kind, data) {
 // Token faqat env'dan (repo'ga yozilmaydi)
 var NEWS_TOKEN = (process.env.NEWS_BOT_TOKEN || "").trim();
 var newsBotInfo = { username: "", id: "" };
+// Test/mock uchun manzillarni almashtirish mumkin (productionda standart).
+var GEMINI_BASE = (process.env.GEMINI_BASE || "https://generativelanguage.googleapis.com").replace(/\/$/, "");
+var NEWS_RSS_BASE = (process.env.NEWS_RSS_BASE || "https://news.google.com").replace(/\/$/, "");
 // Model cooldown: 429/404/503 bo'lgan modellar vaqtincha o'tkazib yuboriladi,
 // shunda world-news-bot bitta modelning limitiga bog'liq bo'lib qolmaydi.
 var newsModelCooldown = new Map();
@@ -5977,6 +5980,11 @@ function newsDefaults() {
     times: ["06:00", "09:00", "12:00", "15:00", "18:00", "21:00"],
     models: ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.5-flash", "gemini-3-flash-preview", "gemini-flash-latest", "gemini-flash-lite-latest", "gemini-3.1-flash-lite-preview", "gemma-4-31b-it", "gemma-4-26b-a4b-it", "gemini-2.5-flash", "gemini-2.5-flash-lite", "antigravity-preview-latest"],
     apiKey: process.env.GEMINI_API_KEY || "",
+    // Rasm generatsiyasi: SDXL (stabilityai/stable-diffusion-xl-base-1.0).
+    imageEnabled: true,
+    imageKey: process.env.HF_API_KEY || "",
+    lastImageStatus: "",
+    lastImageError: "",
     sent: [],
     history: [],
     lastPostAt: "",
@@ -5998,6 +6006,7 @@ function newsCfg() {
   if (!Array.isArray(n.sent)) n.sent = [];
   if (!Array.isArray(n.history)) n.history = [];
   if (!n.apiKey && process.env.GEMINI_API_KEY) n.apiKey = process.env.GEMINI_API_KEY;
+  if (!n.imageKey && process.env.HF_API_KEY) n.imageKey = process.env.HF_API_KEY;
   // Eski (world-news-bot) sozlamalarini yangi botga ko'chirish
   const legacyTimes = ["08:00", "10:00", "12:00", "14:00", "16:00", "18:00", "19:30", "21:00", "22:30", "00:00"];
   if (n.channel === "@WORLD_NEWS_1M") n.channel = d.channel;
@@ -6036,7 +6045,7 @@ function uzbNow() {
 async function newsHeadlines() {
   const q = process.env.NEWS_RSS_QUERY || "technology";
   try {
-    const r = await fetch(`https://news.google.com/rss/search?q=${encodeURIComponent(q + " when:1d")}&hl=en-US&gl=US&ceid=US:en`, {
+    const r = await fetch(`${NEWS_RSS_BASE}/rss/search?q=${encodeURIComponent(q + " when:1d")}&hl=en-US&gl=US&ceid=US:en`, {
       headers: { "user-agent": "Mozilla/5.0" },
       signal: AbortSignal.timeout(20e3)
     });
@@ -6081,6 +6090,96 @@ function newsImageFor(parsed) {
   if (/kod|dastur|linux|python|javascript|ilova|software/.test(t)) return NEWS_IMAGES.code;
   return NEWS_IMAGES.ai;
 }
+// --- Rasm generatsiyasi: Stable Diffusion XL (Hugging Face Inference Providers) ---
+// QOIDA: rasmlarda AYOL KISHI qatnashmaydi. Buni uch qatlam ta'minlaydi:
+//   1) musbat prompt faqat texnika/joziba sahnalarini tasvirlaydi (odam yo'q);
+//   2) salbiy promptda woman/female/portrait/... so'zlari beriladi;
+//   3) yangilik matnidagi (uz/ru/en) ayolga oid so'zlar promptdan olib tashlanadi.
+var NEWS_IMAGE_MODEL = "stabilityai/stable-diffusion-xl-base-1.0";
+var NEWS_IMAGE_PROVIDER = "fal-ai/fast-sdxl";
+var HF_IMAGE_URL = (process.env.HF_IMAGE_URL || "https://router.huggingface.co/fal-ai/fal-ai/fast-sdxl").trim();
+var NEWS_IMAGE_NEGATIVE = "woman, women, girl, girls, lady, ladies, female, feminine, actress, portrait, face, person, people, human, humans, hands, crowd, model";
+var NEWS_IMAGE_PEOPLE_RE = /\b(woman|women|girl|girls|lady|ladies|female|females|feminine|actress|person|people|human|humans|man|men|boy|boys|child|kid|ayol|ayollar|qiz|qizlar|xonim|opam|singil|женщина|женщины|девушка|девушки|мама)\b/gi;
+var NEWS_IMAGE_SCENES = [
+  [/kiber|xavfsiz|security|hack|virus|shifr/, "cybersecurity concept, glowing padlock hologram above a dark server room"],
+  [/robot/, "futuristic robotic arm in a clean laboratory"],
+  [/\bai\b|sun.?iy intellekt|gpt|openai|gemini|neyron|neural/, "glowing artificial intelligence chip on a circuit board, neural network lights"],
+  [/chip|protsessor|nvidia|intel|amd|gpu/, "macro shot of a modern processor chip on a motherboard"],
+  [/kosmos|space|nasa|mars|satellit/, "satellite orbiting above the Earth at sunrise"],
+  [/iphone|android|smartfon|telefon|gadget|qurilma/, "modern smartphone on a dark desk with neon light"],
+  [/kod|dastur|linux|python|javascript|ilova|software/, "code editor with colorful source code on a dark screen"]
+];
+function newsImageScene(parsed) {
+  const t = [parsed.title, (parsed.tags || []).join(" "), (parsed.paragraphs || []).slice(0, 2).join(" ")].join(" ").toLowerCase();
+  for (const [re, scene] of NEWS_IMAGE_SCENES) if (re.test(t)) return scene;
+  return "futuristic technology workspace with monitors and gadgets";
+}
+function newsImagePrompt(parsed) {
+  const scene = newsImageScene(parsed).replace(NEWS_IMAGE_PEOPLE_RE, " ").replace(/\s+/g, " ").trim();
+  // Sarlavhadan faqat lotin harfli mazmunli so'zlar qoladi (ayolga oid so'zlar olib tashlanadi).
+  const words = String(parsed.title || "")
+    .replace(NEWS_IMAGE_PEOPLE_RE, " ")
+    .replace(/[^\p{L}\p{N} ]+/gu, " ")
+    .toLowerCase().split(/\s+/).filter((w) => w.length > 3).slice(0, 8);
+  return [scene, words.join(" "), "technology news illustration, cinematic lighting, ultra detailed, clean composition, empty scene, unpopulated"]
+    .filter(Boolean).join(", ");
+}
+function newsImageKey(cfg) {
+  return String((cfg && cfg.imageKey) || process.env.HF_API_KEY || "").trim();
+}
+// SDXL rasmni yaratadi. Qaytaradi: { url } yoki { buffer, type } — Telegram'ga
+// havola bilan yoki multipart yuklash bilan yuboriladi.
+async function newsHfImage(cfg, parsed) {
+  const key = newsImageKey(cfg);
+  if (!key) throw new Error("HF_API_KEY yo'q - /news sahifasida kiriting");
+  const body = {
+    prompt: newsImagePrompt(parsed),
+    negative_prompt: NEWS_IMAGE_NEGATIVE,
+    image_size: { width: 1024, height: 1024 },
+    num_inference_steps: 30,
+    guidance_scale: 7
+  };
+  const r = await fetch(HF_IMAGE_URL, {
+    method: "POST",
+    headers: { authorization: "Bearer " + key, "content-type": "application/json", accept: "application/json" },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(120e3)
+  });
+  const type = String(r.headers.get("content-type") || "");
+  if (/^image\//i.test(type)) return { buffer: Buffer.from(await r.arrayBuffer()), type };
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    const err = new Error("SDXL " + r.status + ": " + String((j && (j.error || j.message)) || "xato").slice(0, 200));
+    err.status = r.status;
+    throw err;
+  }
+  const first = (j.images || [])[0];
+  const url = typeof first === "string" ? first : first && first.url;
+  if (typeof url === "string" && /^https?:\/\//i.test(url)) return { url };
+  throw new Error("SDXL rasm qaytarmadi");
+}
+// sendPhoto: havola bo'lsa URL bilan, baytlar bo'lsa multipart yuklash bilan.
+async function newsSendPhoto(chatId, image, caption, parseMode) {
+  if (!image) return { ok: false, description: "rasm yo'q" };
+  if (typeof image === "string") image = { url: image };
+  if (image.url) {
+    const params = { chat_id: chatId, photo: image.url };
+    if (caption) params.caption = caption.slice(0, 1024);
+    if (parseMode) params.parse_mode = parseMode;
+    return newsTg("sendPhoto", params, 60e3);
+  }
+  const form = new FormData();
+  form.append("chat_id", String(chatId));
+  if (caption) form.append("caption", caption.slice(0, 1024));
+  if (parseMode) form.append("parse_mode", parseMode);
+  form.append("photo", new Blob([image.buffer], { type: image.type || "image/jpeg" }), "news.jpg");
+  try {
+    const r = await fetch(`${API}/bot${NEWS_TOKEN}/sendPhoto`, { method: "POST", body: form, signal: AbortSignal.timeout(60e3) });
+    return await r.json().catch(() => ({ ok: false, description: "javob o'qilmadi" }));
+  } catch (e) {
+    return { ok: false, description: e.message, network: true };
+  }
+}
 // Maqola sahifasidan og:image ni olib kelish (post rasm bilan chiqishi uchun).
 async function newsOgImage(link) {
   if (!link) return "";
@@ -6124,7 +6223,7 @@ function newsParse(raw) {
   return { title, paragraphs, tags: uniq, srcIdx };
 }
 async function newsGemini(cfg, model, prompt) {
-  const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(cfg.apiKey)}`, {
+  const r = await fetch(`${GEMINI_BASE}/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(cfg.apiKey)}`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
@@ -6198,19 +6297,33 @@ async function newsPublish(trigger, dry) {
       save();
       return { ok: true, dry: true, text: body, model: cfg.lastModel };
     }
-    // Rasm: modeldagi IMAGE_URL yoki manba maqolaning og:image.
-    let image = "";
-    const mu = gen.text.match(/IMAGE_URL:\s*(\S+)/i);
-    if (mu) image = mu[1].trim();
-    const heads = gen.heads || [];
-    const pick = heads[Math.min(heads.length - 1, Math.max(0, (parsed.srcIdx || 1) - 1))] || heads[0];
-    // Google News havolasi og:image bermaydi — to'g'ridan-to'g'ri manba bo'lsa urinamiz.
-    if (!image && pick && pick.link && !/news\.google\.com/i.test(pick.link)) image = await newsOgImage(pick.link);
-    if (!image) image = newsImageFor(parsed);
+    // Rasm: avval SDXL generatsiyasi (ayol kishi qatnashmaydi), u ishlamasa —
+    // mavzu bo'yicha barqaror (odamsiz) rasm. Maqolaning og:image'i ishlatilmaydi:
+    // u tasodifiy odam (shu jumladan ayol) tasvirini olib kelishi mumkin.
+    let image = null;
+    if (cfg.imageEnabled !== false) {
+      try {
+        image = await newsHfImage(cfg, parsed);
+        cfg.lastImageStatus = image.buffer ? "sdxl-yuklama" : "sdxl";
+        cfg.lastImageError = "";
+      } catch (e) {
+        cfg.lastImageStatus = "xato";
+        cfg.lastImageError = e.message;
+        console.error("News bot: SDXL rasm xatosi ->", e.message);
+      }
+    } else {
+      cfg.lastImageStatus = "o'chirilgan";
+      cfg.lastImageError = "";
+    }
+    if (!image) {
+      const mu = gen.text.match(/IMAGE_URL:\s*(\S+)/i);
+      const fallback = (mu && mu[1].trim()) || newsImageFor(parsed);
+      image = fallback ? { url: fallback } : null;
+    }
     const html = newsCaption(parsed);
     let sent;
     if (image) {
-      sent = await newsTg("sendPhoto", { chat_id: cfg.channel, photo: image, caption: html.slice(0, 1024), parse_mode: "HTML" });
+      sent = await newsSendPhoto(cfg.channel, image, html, "HTML");
       if (!sent.ok) sent = await newsTg("sendMessage", { chat_id: cfg.channel, text: html.slice(0, 4096), parse_mode: "HTML" });
     } else {
       sent = await newsTg("sendMessage", { chat_id: cfg.channel, text: html.slice(0, 4096), parse_mode: "HTML" });
@@ -6219,7 +6332,7 @@ async function newsPublish(trigger, dry) {
     if (!sent.ok && /can't parse entities|unsupported start tag|Unclosed/i.test(sent.description || "")) {
       const plain = newsStripTags(html);
       sent = image
-        ? await newsTg("sendPhoto", { chat_id: cfg.channel, photo: image, caption: plain.slice(0, 1024) })
+        ? await newsSendPhoto(cfg.channel, image, plain, "")
         : await newsTg("sendMessage", { chat_id: cfg.channel, text: plain.slice(0, 4096) });
     }
     if (!sent.ok) throw new Error(sent.description || "Telegram xatosi");
@@ -6365,6 +6478,11 @@ pre{white-space:pre-wrap;background:#0f1219;border:1px solid #2b3243;border-radi
     <div><label>Modellar (tartib bo'yicha)</label><input id="models" placeholder="gemini-3.1-flash-lite, gemini-3.5-flash-lite"></div>
   </div>
   <label>Gemini API kaliti</label><input id="apiKey" type="password" placeholder="o'zgarmasin desangiz bo'sh qoldiring">
+  <div class="row">
+    <div><label>Rasm generatsiyasi (SDXL)</label><select id="imageEnabled"><option value="1">Yoqilgan</option><option value="0">O'chirilgan</option></select></div>
+    <div><label>Hugging Face kaliti (HF_API_KEY)</label><input id="imageKey" type="password" placeholder="o'zgarmasin desangiz bo'sh qoldiring"></div>
+  </div>
+  <div class="muted" id="imageInfo">Rasm: —</div>
   <label>Jadval (vergul bilan, Asia/Tashkent)</label><input id="times" placeholder="08:00, 12:00, 18:00">
   <div style="display:flex;gap:10px;margin-top:14px;flex-wrap:wrap">
     <button id="save">Saqlash</button>
@@ -6379,6 +6497,9 @@ const $=(s)=>document.querySelector(s);
 async function load(){
  const r=await fetch('/api/news');const d=await r.json();
  $('#enabled').value=d.enabled?'1':'0';$('#channel').value=d.channel||'';$('#models').value=(d.models||[]).join(', ');
+ $('#imageEnabled').value=d.imageEnabled?'1':'0';
+ $('#imageKey').placeholder=d.hasImageKey?('kalit bor ('+d.imageKeySource+') - o\'zgartirmasangiz bo\'sh qoldiring'):'HF kaliti yo\'q - kiriting';
+ $('#imageInfo').textContent='Rasm: '+(d.imageModel||'SDXL')+(d.imageEnabled?' · yoqilgan':' · o\'chirilgan')+(d.hasImageKey?'':' · kalit yo\'q')+(d.lastImageStatus?(' · oxirgi: '+d.lastImageStatus):'')+(d.lastImageError?(' · xato: '+d.lastImageError):'');
  $('#times').value=(d.times||[]).join(', ');
  $('#apiKey').placeholder=d.hasKey?('kalit bor ('+d.keySource+') - o\'zgartirmasangiz bo\'sh qoldiring'):'kalit yo\'q - kiriting';
  $('#who').textContent=d.bot.username?('@'+d.bot.username):'bot ulanmagan';
@@ -6389,10 +6510,10 @@ async function load(){
 }
 $('#save').onclick=async()=>{
  $('#save').disabled=true;
- const body={enabled:$('#enabled').value==='1',channel:$('#channel').value.trim(),models:$('#models').value.trim(),times:$('#times').value,apiKey:$('#apiKey').value};
+ const body={enabled:$('#enabled').value==='1',channel:$('#channel').value.trim(),models:$('#models').value.trim(),times:$('#times').value,apiKey:$('#apiKey').value,imageEnabled:$('#imageEnabled').value==='1',imageKey:$('#imageKey').value};
  const r=await fetch('/api/news',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
  const d=await r.json();$('#save').disabled=false;
- if(!d.ok) alert(d.error||'xato'); else { $('#apiKey').value=''; load(); }
+ if(!d.ok) alert(d.error||'xato'); else { $('#apiKey').value='';$('#imageKey').value=''; load(); }
 };
 $('#dry').onclick=async()=>{
  $('#dry').disabled=true;const st=$('#state');st.textContent='sinov…';st.className='pill';
@@ -6430,6 +6551,10 @@ function sanitizeForExport(state) {
   if (s.news && s.news.apiKey) {
     s.news.apiKey = "";
     removed.push("settings.news.apiKey");
+  }
+  if (s.news && s.news.imageKey) {
+    s.news.imageKey = "";
+    removed.push("settings.news.imageKey");
   }
   if (Array.isArray(out.adminUsers)) {
     out.adminUsers = out.adminUsers.map((a) => {
@@ -6616,6 +6741,8 @@ var server = http.createServer((req, res) => {
         if (models.length) cfg.models = models;
         if (times.length) cfg.times = times;
         if (b.apiKey) cfg.apiKey = String(b.apiKey).trim();
+        if (b.imageEnabled !== void 0) cfg.imageEnabled = !!b.imageEnabled;
+        if (b.imageKey) cfg.imageKey = String(b.imageKey).trim();
         cfg.lastError = "";
         save();
         res.writeHead(200, { "content-type": "application/json" });
@@ -6632,6 +6759,13 @@ var server = http.createServer((req, res) => {
       lastModel: cfg.lastModel || "",
       hasKey: !!cfg.apiKey,
       keySource: process.env.GEMINI_API_KEY ? "env" : cfg.apiKey ? "panel" : "yo'q",
+      imageEnabled: cfg.imageEnabled !== false,
+      imageModel: NEWS_IMAGE_MODEL,
+      imageProvider: NEWS_IMAGE_PROVIDER,
+      hasImageKey: !!newsImageKey(cfg),
+      imageKeySource: process.env.HF_API_KEY ? "env" : cfg.imageKey ? "panel" : "yo'q",
+      lastImageStatus: cfg.lastImageStatus || "",
+      lastImageError: cfg.lastImageError || "",
       lastPostAt: cfg.lastPostAt,
       lastStatus: cfg.lastStatus,
       lastError: cfg.lastError,

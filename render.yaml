@@ -33,6 +33,9 @@ services:
       # Gemini API kaliti
       - key: GEMINI_API_KEY
         sync: false
+      # Hugging Face tokeni — yangiliklar boti uchun SDXL rasm generatsiyasi
+      - key: HF_API_KEY
+        sync: false
       # Doimiy saqlash (Postgres) — bo'sh bo'lsa fayl rejimi
       - key: DATABASE_URL
         sync: false
@@ -46,3 +49,6 @@ services:
         value: "1"
       - key: KEEP_ALIVE_SEC
         value: "600"
+      # Kanal adminligi ikki marta tasdiqlash oynasi (soniya).
+      - key: ADMIN_LOCK_CONFIRM_SEC
+        value: "45"
