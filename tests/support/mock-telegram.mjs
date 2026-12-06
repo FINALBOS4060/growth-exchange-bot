@@ -193,7 +193,12 @@ http
         }, hold);
       }
       if (method === "sendMessage" || method === "sendPhoto") {
-        fs.appendFileSync(OUT, JSON.stringify({ at: Date.now(), method, chat: p.chat_id, text: p.text || p.caption || "", photo: p.photo || "", kb: p.reply_markup || null }) + "\n");
+        // Rasm bayt sifatida (multipart) yuborilganda JSON tana bo'lmaydi:
+        // uni `photo: "[upload]"` bilan qayd etamiz, aks holda test rasm
+        // yuklanganini ko'ra olmaydi.
+        const isUpload = /multipart\/form-data/i.test(String(req.headers["content-type"] || ""));
+        const upChat = isUpload ? (body.match(/name="chat_id"\r?\n\r?\n([^\r\n"]+)/) || [])[1] || "" : p.chat_id;
+        fs.appendFileSync(OUT, JSON.stringify({ at: Date.now(), method, chat: upChat, text: p.text || p.caption || "", photo: isUpload ? "[upload]" : p.photo || "", uploadBytes: isUpload ? Buffer.byteLength(body) : 0, kb: p.reply_markup || null }) + "\n");
         return reply(res, { ok: true, result: { message_id: 1 } });
       }
       if (method === "answerCallbackQuery" || method === "deleteWebhook" || method === "setMyCommands") return reply(res, { ok: true, result: true });

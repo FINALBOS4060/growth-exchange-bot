@@ -6,7 +6,8 @@
 //  C. «Sinov» (dry) rejimi rasm generatsiyasini chaqirmaydi.
 //  D. Rasm o'chirilganda zaxira (odamsiz, mavzu bo'yicha) rasm ishlatiladi.
 //  E. SDXL yiqilganda DeepAI zaxirasi rasm beradi (o'sha qoida bilan).
-//  F. Ikkalasi ham yiqilsa post baribir ketadi va sabab panelga yoziladi.
+//  F. DeepAI ham yiqilganda Cloudflare Workers AI (FLUX) rasm beradi.
+//  G. Uchala provayder ham yiqilsa post baribir ketadi va sabab panelga yoziladi.
 //
 // Tashqi tarmoqqa chiqmaydi: Gemini, RSS, Hugging Face va DeepAI — lokal mock.
 import fs from "node:fs";
@@ -24,6 +25,7 @@ const OUT = "data/news-img-out.log";
 const CALLS = "data/news-img-calls.log";
 const HF_LOG = "data/news-img-hf.jsonl";
 const DEEPAI_LOG = "data/news-img-deepai.jsonl";
+const CFL_LOG = "data/news-img-cf.jsonl";
 const CHANNEL = "@Dunyo_Yangiliklari_Texno";
 
 const results = [];
@@ -40,6 +42,7 @@ fs.writeFileSync(OUT, "");
 fs.writeFileSync(CALLS, "");
 fs.writeFileSync(HF_LOG, "");
 fs.writeFileSync(DEEPAI_LOG, "");
+fs.writeFileSync(CFL_LOG, "");
 
 const ARTICLE = [
   "SARLAVHA: 🚀 Yangi AI chiplar bozorga chiqdi",
@@ -61,8 +64,12 @@ const DEEPAI_URL = "api.deepai.org/job-view-file/abc123/output.jpg";
 
 let hfCalls = 0;
 let deepaiCalls = 0;
+let cfCalls = 0;
 let sdxlFail = false;
 let deepaiFail = false;
+let cfFail = false;
+// Cloudflare javobi base64 JPEG bo'ladi; mazmuni muhim emas, hajmi yetarli.
+const CF_JPEG_B64 = Buffer.alloc(3000, 7).toString("base64");
 
 const upstream = http.createServer((req, res) => {
   let body = "";
@@ -75,6 +82,11 @@ const upstream = http.createServer((req, res) => {
     }
     if (req.url.startsWith("/__deepai-fail")) {
       deepaiFail = true;
+      res.writeHead(200, { "content-type": "text/plain" });
+      return res.end("ok");
+    }
+    if (req.url.startsWith("/__cf-fail")) {
+      cfFail = true;
       res.writeHead(200, { "content-type": "text/plain" });
       return res.end("ok");
     }
@@ -95,6 +107,16 @@ const upstream = http.createServer((req, res) => {
       }
       res.writeHead(200, { "content-type": "application/json" });
       return res.end(JSON.stringify({ images: [{ url: SDXL_URL, width: 1024, height: 1024 }] }));
+    }
+    if (req.url.startsWith("/cf/ai/run")) {
+      cfCalls++;
+      fs.appendFileSync(CFL_LOG, JSON.stringify({ at: Date.now(), auth: req.headers.authorization || "", body: JSON.parse(body || "{}") }) + "\n");
+      if (cfFail) {
+        res.writeHead(429, { "content-type": "application/json" });
+        return res.end(JSON.stringify({ success: false, errors: [{ code: 3040, message: "Capacity temporarily exceeded" }], result: null }));
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      return res.end(JSON.stringify({ success: true, errors: [], result: { image: CF_JPEG_B64 } }));
     }
     if (req.url.startsWith("/api/text2img")) {
       deepaiCalls++;
@@ -141,7 +163,10 @@ srv = spawn("node", ["server.js"], {
     HF_API_KEY: "test-hf-key",
     HF_IMAGE_URL: `http://127.0.0.1:${UP}/fal-ai/fast-sdxl`,
     DEEPAI_API_KEY: "test-deepai-key",
-    DEEPAI_IMAGE_URL: `http://127.0.0.1:${UP}/api/text2img`
+    DEEPAI_IMAGE_URL: `http://127.0.0.1:${UP}/api/text2img`,
+    CF_ACCOUNT_ID: "test-cf-account",
+    CF_API_KEY: "test-cf-key",
+    CF_IMAGE_URL: `http://127.0.0.1:${UP}/cf/ai/run/flux`
   },
   stdio: [process.env.SHOW_LOGS ? "inherit" : "ignore", "pipe", "pipe"]
 });
@@ -165,6 +190,7 @@ const readLog = (file) => {
 };
 const hfRequests = () => readLog(HF_LOG);
 const deepaiRequests = () => readLog(DEEPAI_LOG);
+const cfRequests = () => readLog(CFL_LOG);
 
 let cookie = "";
 async function api(path, opts = {}) {
@@ -206,6 +232,17 @@ async function main() {
     page.status === 200 && /imageEnabled/.test(pageHtml) && /Hugging Face kaliti/.test(pageHtml), `HTTP ${page.status}`);
   check("/news sahifasida DeepAI zaxira kaliti bor",
     page.status === 200 && /deepaiKey/.test(pageHtml) && /DeepAI kaliti/.test(pageHtml), `HTTP ${page.status}`);
+  check("/news sahifasida Cloudflare maydonlari bor",
+    page.status === 200 && /id="cfAccountId"/.test(pageHtml) && /id="cfKey"/.test(pageHtml) && /Cloudflare API token/.test(pageHtml), `HTTP ${page.status}`);
+  // Panel skripti brauzerda bajariladi: sintaksis xatosi bo'lsa panel o'lik.
+  let pageJsOk = true;
+  try {
+    new Function((pageHtml.match(/<script>([\s\S]*?)<\/script>/) || [])[1] || "");
+  } catch (e) {
+    pageJsOk = false;
+    console.log("      skript xatosi:", e.message);
+  }
+  check("/news sahifasidagi skript sintaksis xatosiz", pageJsOk);
 
   /* ---------- A + B. SDXL rasm bilan post ---------- */
   const post = await api("/api/news/post", { method: "POST" });
@@ -216,6 +253,7 @@ async function main() {
     photos.length ? String(photos[0].photo) : "yo'q");
   check("SDXL faqat bir marta chaqirildi", hfCalls === 1, String(hfCalls));
   check("SDXL ishlaganda DeepAI chaqirilmadi", deepaiCalls === 0, String(deepaiCalls));
+  check("SDXL ishlaganda Cloudflare chaqirilmadi", cfCalls === 0, String(cfCalls));
 
   const hf = hfRequests()[0] || { body: {} };
   const prompt = String(hf.body.prompt || "");
@@ -234,12 +272,17 @@ async function main() {
   check("panelda DeepAI zaxirasi ko'rsatilgan",
     st.json.imageFallbackProvider === "deepai/text2img" && st.json.hasDeepaiKey === true,
     JSON.stringify({ imageFallbackProvider: st.json.imageFallbackProvider, hasDeepaiKey: st.json.hasDeepaiKey }));
+  check("panelda Cloudflare zaxirasi ko'rsatilgan",
+    st.json.imageThirdProvider === "@cf/black-forest-labs/flux-1-schnell" && st.json.hasCfKey === true &&
+    Array.isArray(st.json.imageProviders) && st.json.imageProviders.length === 3,
+    JSON.stringify({ imageThirdProvider: st.json.imageThirdProvider, hasCfKey: st.json.hasCfKey, imageProviders: st.json.imageProviders }));
 
   /* ---------- C. Sinov rejimi rasm yaratmaydi ---------- */
   const dry = await api("/api/news/post?dry=1", { method: "POST" });
   check("sinov rejimi matn qaytardi", dry.status === 200 && dry.json.dry === true, dry.text.slice(0, 200));
   check("sinov rejimida SDXL chaqirilmadi", hfCalls === 1, String(hfCalls));
   check("sinov rejimida DeepAI chaqirilmadi", deepaiCalls === 0, String(deepaiCalls));
+  check("sinov rejimida Cloudflare chaqirilmadi", cfCalls === 0, String(cfCalls));
 
   /* ---------- D. Rasm o'chirilsa — zaxira rasm ---------- */
   const saved = await api("/api/news", { method: "POST", body: JSON.stringify({ imageEnabled: false }) });
@@ -250,6 +293,7 @@ async function main() {
   check("zaxira rasm ishlatildi", photos2.length === 2 && /images\.unsplash\.com/.test(String(photos2[1].photo)),
     photos2.length > 1 ? String(photos2[1].photo) : "yo'q");
   check("o'chirilganda SDXL chaqirilmadi", hfCalls === 1, String(hfCalls));
+  check("o'chirilganda Cloudflare chaqirilmadi", cfCalls === 0, String(cfCalls));
 
   /* ---------- E. SDXL yiqildi — DeepAI zaxirasi ---------- */
   await api("/api/news", { method: "POST", body: JSON.stringify({ imageEnabled: true }) });
@@ -276,17 +320,39 @@ async function main() {
     /\bwoman\b/i.test(dpNegative) && /\bfemale\b/i.test(dpNegative) && /\bportrait\b/i.test(dpNegative), dpNegative);
   check("DeepAI qoida: prompt odamsiz sahna so'raydi", /empty scene/i.test(dpText) && /unpopulated/i.test(dpText), dpText);
 
-  /* ---------- F. Ikkalasi ham yiqildi — post baribir ketadi ---------- */
+  /* ---------- F. DeepAI ham yiqildi — Cloudflare zaxirasi ---------- */
   await toggle("/__deepai-fail");
   const post4 = await api("/api/news/post", { method: "POST" });
-  check("ikkala provayder yiqilganda ham post ketadi", post4.status === 200 && post4.json.ok === true, post4.text.slice(0, 300));
+  check("DeepAI yiqilganda Cloudflare rasm beradi", post4.status === 200 && post4.json.ok === true, post4.text.slice(0, 300));
   const photos4 = channelRows("sendPhoto");
-  check("oxirgi zaxira rasm ishlatildi", photos4.length === 4 && /images\.unsplash\.com/.test(String(photos4[3].photo)),
-    photos4.length > 3 ? String(photos4[3].photo) : "yo'q");
+  check("Cloudflare rasmi bayt sifatida yuklandi",
+    photos4.length === 4 && photos4[3].photo === "[upload]" && Number(photos4[3].uploadBytes) > 0,
+    photos4.length > 3 ? JSON.stringify({ photo: photos4[3].photo, bytes: photos4[3].uploadBytes }) : "yo'q");
+  check("Cloudflare faqat bir marta chaqirildi", cfCalls === 1, String(cfCalls));
+
+  const cf = cfRequests()[0] || { body: {} };
+  check("Cloudflare kaliti Bearer sarlavhasida", String(cf.auth) === "Bearer test-cf-key", String(cf.auth));
+  const cfPrompt = String(cf.body.prompt || "");
+  check("Cloudflare qoida: promptda ayol/odam so'zi yo'q",
+    cfPrompt.length > 0 && !/\b(woman|women|girl|girls|lady|female|actress|person|people|human|man|men|ayol|qiz)\b/i.test(cfPrompt),
+    cfPrompt);
+  check("Cloudflare qoida: prompt odamsiz sahna so'raydi", /empty scene/i.test(cfPrompt) && /unpopulated/i.test(cfPrompt), cfPrompt);
+
   const st4 = await api("/api/news");
-  check("panel xatoni ikkala provayder bilan ko'rsatadi",
-    st4.json.lastImageStatus === "xato" && /SDXL/.test(st4.json.lastImageError) && /DeepAI/.test(st4.json.lastImageError),
-    JSON.stringify({ lastImageStatus: st4.json.lastImageStatus, lastImageError: st4.json.lastImageError }));
+  check("panel Cloudflare zaxirasini qayd etdi", st4.json.lastImageStatus === "cloudflare",
+    JSON.stringify({ lastImageStatus: st4.json.lastImageStatus }));
+
+  /* ---------- G. Uchala provayder ham yiqildi — post baribir ketadi ---------- */
+  await toggle("/__cf-fail");
+  const post5 = await api("/api/news/post", { method: "POST" });
+  check("uchala provayder yiqilganda ham post ketadi", post5.status === 200 && post5.json.ok === true, post5.text.slice(0, 300));
+  const photos5 = channelRows("sendPhoto");
+  check("oxirgi zaxira rasm ishlatildi", photos5.length === 5 && /images\.unsplash\.com/.test(String(photos5[4].photo)),
+    photos5.length > 4 ? String(photos5[4].photo) : "yo'q");
+  const st5 = await api("/api/news");
+  check("panel xatoni uchala provayder bilan ko'rsatadi",
+    st5.json.lastImageStatus === "xato" && /SDXL/.test(st5.json.lastImageError) && /DeepAI/.test(st5.json.lastImageError) && /Cloudflare/.test(st5.json.lastImageError),
+    JSON.stringify({ lastImageStatus: st5.json.lastImageStatus, lastImageError: st5.json.lastImageError }));
 
   await finish();
 }

@@ -39,6 +39,11 @@ services:
       # DeepAI kaliti — SDXL ishlamasa zaxira rasm yaratadi
       - key: DEEPAI_API_KEY
         sync: false
+      # Cloudflare Workers AI — uchinchi rasm provayderi (Account ID + token)
+      - key: CF_ACCOUNT_ID
+        sync: false
+      - key: CF_API_KEY
+        sync: false
       # Doimiy saqlash (Postgres) — bo'sh bo'lsa fayl rejimi
       - key: DATABASE_URL
         sync: false

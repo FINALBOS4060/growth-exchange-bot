@@ -5985,6 +5985,9 @@ function newsDefaults() {
     imageKey: process.env.HF_API_KEY || "",
     // Zaxira rasm provayderi (DeepAI text2img).
     deepaiKey: process.env.DEEPAI_API_KEY || "",
+    // Uchinchi rasm provayderi (Cloudflare Workers AI).
+    cfAccountId: process.env.CF_ACCOUNT_ID || "",
+    cfKey: process.env.CF_API_KEY || "",
     lastImageStatus: "",
     lastImageError: "",
     sent: [],
@@ -6010,6 +6013,8 @@ function newsCfg() {
   if (!n.apiKey && process.env.GEMINI_API_KEY) n.apiKey = process.env.GEMINI_API_KEY;
   if (!n.imageKey && process.env.HF_API_KEY) n.imageKey = process.env.HF_API_KEY;
   if (!n.deepaiKey && process.env.DEEPAI_API_KEY) n.deepaiKey = process.env.DEEPAI_API_KEY;
+  if (!n.cfKey && process.env.CF_API_KEY) n.cfKey = process.env.CF_API_KEY;
+  if (!n.cfAccountId && CF_ACCOUNT_ID) n.cfAccountId = CF_ACCOUNT_ID;
   // Eski (world-news-bot) sozlamalarini yangi botga ko'chirish
   const legacyTimes = ["08:00", "10:00", "12:00", "14:00", "16:00", "18:00", "19:30", "21:00", "22:30", "00:00"];
   if (n.channel === "@WORLD_NEWS_1M") n.channel = d.channel;
@@ -6106,6 +6111,12 @@ var NEWS_IMAGE_NEGATIVE = "woman, women, girl, girls, lady, ladies, female, femi
 // yerdan olinadi; qoida o'sha — rasmlarda ayol kishi qatnashmaydi.
 var DEEPAI_IMAGE_URL = (process.env.DEEPAI_IMAGE_URL || "https://api.deepai.org/api/text2img").trim();
 var DEEPAI_IMAGE_MODEL = "deepai/text2img";
+// Uchinchi provayder: Cloudflare Workers AI (FLUX.1 schnell). Bepul rejada
+// kuniga 10 000 neyron (~170-230 rasm), suv belgisi yo'q. Kalit ikki qismdan:
+// Account ID + Workers AI ruxsatli API token.
+var CF_ACCOUNT_ID = String(process.env.CF_ACCOUNT_ID || "").trim();
+var CF_IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell";
+var CF_IMAGE_URL = String(process.env.CF_IMAGE_URL || "").trim(); // test uchun to'liq manzil
 var NEWS_IMAGE_PEOPLE_RE = /\b(woman|women|girl|girls|lady|ladies|female|females|feminine|actress|person|people|human|humans|man|men|boy|boys|child|kid|ayol|ayollar|qiz|qizlar|xonim|opam|singil|женщина|женщины|девушка|девушки|мама)\b/gi;
 var NEWS_IMAGE_SCENES = [
   [/kiber|xavfsiz|security|hack|virus|shifr/, "cybersecurity concept, glowing padlock hologram above a dark server room"],
@@ -6198,7 +6209,44 @@ async function newsDeepaiImage(cfg, parsed) {
   if (/^[\w.-]+\.[a-z]{2,}\//i.test(url)) return { url: "https://" + url };
   throw new Error("DeepAI rasm qaytarmadi");
 }
-// Provayderlar tartibi: SDXL (asosiy) -> DeepAI (zaxira). Hech biri ishlamasa
+function newsCfAccount(cfg) {
+  return String((cfg && cfg.cfAccountId) || CF_ACCOUNT_ID || "").trim();
+}
+function newsCfKey(cfg) {
+  return String((cfg && cfg.cfKey) || process.env.CF_API_KEY || "").trim();
+}
+// Cloudflare Workers AI (FLUX.1 schnell) — uchinchi kanal. Javob base64 JPEG
+// bo'ladi, shuning uchun bayt sifatida (multipart) yuklanadi. Qoida o'sha:
+// odamsiz sahna, promptdan ayolga oid so'zlar olib tashlanadi.
+async function newsCloudflareImage(cfg, parsed) {
+  const key = newsCfKey(cfg);
+  const acct = newsCfAccount(cfg);
+  if (!key) throw new Error("CF_API_KEY yo'q - /news sahifasida kiriting");
+  if (!acct && !CF_IMAGE_URL) throw new Error("Cloudflare Account ID yo'q - /news sahifasida kiriting");
+  const url = CF_IMAGE_URL || `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(acct)}/ai/run/${CF_IMAGE_MODEL}`;
+  const r = await fetch(url, {
+    method: "POST",
+    headers: { authorization: "Bearer " + key, "content-type": "application/json", accept: "application/json" },
+    body: JSON.stringify({ prompt: newsImagePrompt(parsed), seed: 1 + Math.floor(Math.random() * 999999) }),
+    signal: AbortSignal.timeout(120e3)
+  });
+  const type = String(r.headers.get("content-type") || "");
+  if (/^image\//i.test(type)) return { buffer: Buffer.from(await r.arrayBuffer()), type };
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok || j.success === false) {
+    const first = (j && j.errors && j.errors[0]) || {};
+    const err = new Error("Cloudflare " + r.status + ": " + String(first.message || (j && (j.error || j.message)) || "xato").slice(0, 200));
+    err.status = r.status;
+    throw err;
+  }
+  const b64 = j && j.result && j.result.image;
+  if (typeof b64 === "string" && b64.length > 500) {
+    const buffer = Buffer.from(b64, "base64");
+    if (buffer.length > 1000) return { buffer, type: "image/jpeg" };
+  }
+  throw new Error("Cloudflare rasm qaytarmadi");
+}
+// Provayderlar tartibi: SDXL (asosiy) -> DeepAI -> Cloudflare (zaxira). Hech biri ishlamasa
 // image null bo'ladi va post mavzu bo'yicha barqaror odamsiz rasm bilan chiqadi.
 async function newsMakeImage(cfg, parsed) {
   const errors = [];
@@ -6215,6 +6263,13 @@ async function newsMakeImage(cfg, parsed) {
   } catch (e) {
     errors.push("DeepAI: " + e.message);
     console.error("News bot: DeepAI rasm xatosi ->", e.message);
+  }
+  try {
+    const image = await newsCloudflareImage(cfg, parsed);
+    return { image, provider: "cloudflare", errors };
+  } catch (e) {
+    errors.push("Cloudflare: " + e.message);
+    console.error("News bot: Cloudflare rasm xatosi ->", e.message);
   }
   return { image: null, provider: "", errors };
 }
@@ -6538,6 +6593,8 @@ pre{white-space:pre-wrap;background:#0f1219;border:1px solid #2b3243;border-radi
     <div><label>Rasm generatsiyasi (SDXL)</label><select id="imageEnabled"><option value="1">Yoqilgan</option><option value="0">O'chirilgan</option></select></div>
     <div><label>Hugging Face kaliti (HF_API_KEY)</label><input id="imageKey" type="password" placeholder="o'zgarmasin desangiz bo'sh qoldiring"></div>
     <div><label>DeepAI kaliti (zaxira)</label><input id="deepaiKey" type="password" placeholder="o'zgarmasin desangiz bo'sh qoldiring"></div>
+    <div><label>Cloudflare Account ID</label><input id="cfAccountId" placeholder="masalan 023e105f4ecef8ad9ca31a8372d0c353"></div>
+    <div><label>Cloudflare API token (Workers AI)</label><input id="cfKey" type="password" placeholder="o'zgarmasin desangiz bo'sh qoldiring"></div>
   </div>
   <div class="muted" id="imageInfo">Rasm: —</div>
   <label>Jadval (vergul bilan, Asia/Tashkent)</label><input id="times" placeholder="08:00, 12:00, 18:00">
@@ -6555,36 +6612,39 @@ async function load(){
  const r=await fetch('/api/news');const d=await r.json();
  $('#enabled').value=d.enabled?'1':'0';$('#channel').value=d.channel||'';$('#models').value=(d.models||[]).join(', ');
  $('#imageEnabled').value=d.imageEnabled?'1':'0';
- $('#imageKey').placeholder=d.hasImageKey?('kalit bor ('+d.imageKeySource+') - o\'zgartirmasangiz bo\'sh qoldiring'):'HF kaliti yo\'q - kiriting';
- $('#imageInfo').textContent='Rasm: '+(d.imageModel||'SDXL')+(d.imageEnabled?' · yoqilgan':' · o\'chirilgan')+(d.hasImageKey?'':' · kalit yo\'q')+(d.lastImageStatus?(' · oxirgi: '+d.lastImageStatus):'')+(d.lastImageError?(' · xato: '+d.lastImageError):'');
- $('#deepaiKey').placeholder=d.hasDeepaiKey?('kalit bor ('+d.deepaiKeySource+') - o\'zgartirmasangiz bo\'sh qoldiring'):'DeepAI kaliti yo\'q - kiriting';
- $('#imageInfo').textContent+=(d.hasDeepaiKey?' · DeepAI kaliti bor':' · DeepAI kaliti yo\'q');
+ $('#imageKey').placeholder=d.hasImageKey?('kalit bor ('+d.imageKeySource+') - o\\'zgartirmasangiz bo\\'sh qoldiring'):'HF kaliti yo\\'q - kiriting';
+ $('#imageInfo').textContent='Rasm: '+(d.imageModel||'SDXL')+(d.imageEnabled?' · yoqilgan':' · o\\'chirilgan')+(d.hasImageKey?'':' · kalit yo\\'q')+(d.lastImageStatus?(' · oxirgi: '+d.lastImageStatus):'')+(d.lastImageError?(' · xato: '+d.lastImageError):'');
+ $('#deepaiKey').placeholder=d.hasDeepaiKey?('kalit bor ('+d.deepaiKeySource+') - o\\'zgartirmasangiz bo\\'sh qoldiring'):'DeepAI kaliti yo\\'q - kiriting';
+ $('#imageInfo').textContent+=(d.hasDeepaiKey?' · DeepAI kaliti bor':' · DeepAI kaliti yo\\'q');
+ $('#cfAccountId').value=d.cfAccountId||'';
+ $('#cfKey').placeholder=d.hasCfKey?('kalit bor ('+d.cfKeySource+') - o\\'zgartirmasangiz bo\\'sh qoldiring'):'Cloudflare kaliti yo\\'q - kiriting';
+ $('#imageInfo').textContent+=(d.hasCfKey?' · Cloudflare kaliti bor':' · Cloudflare kaliti yo\\'q');
  $('#times').value=(d.times||[]).join(', ');
- $('#apiKey').placeholder=d.hasKey?('kalit bor ('+d.keySource+') - o\'zgartirmasangiz bo\'sh qoldiring'):'kalit yo\'q - kiriting';
+ $('#apiKey').placeholder=d.hasKey?('kalit bor ('+d.keySource+') - o\\'zgartirmasangiz bo\\'sh qoldiring'):'kalit yo\\'q - kiriting';
  $('#who').textContent=d.bot.username?('@'+d.bot.username):'bot ulanmagan';
  const st=$('#state');st.textContent=d.lastStatus||'tayyor';
  st.className='pill '+(d.lastStatus==='xato'?'err':(d.lastStatus==='yuborildi'?'ok':''));
  $('#last').textContent='Oxirgi post: '+(d.lastPostAt||'—')+(d.lastModel?(' · model: '+d.lastModel):'')+(d.lastError?(' · xato: '+d.lastError):'');
- $('#hist').innerHTML=(d.history||[]).map(h=>'<li><b>'+h.at+'</b> · '+h.title+' <span class="muted">('+h.trigger+')</span></li>').join('')||'<li class="muted">Tarix bo\'sh</li>';
+ $('#hist').innerHTML=(d.history||[]).map(h=>'<li><b>'+h.at+'</b> · '+h.title+' <span class="muted">('+h.trigger+')</span></li>').join('')||'<li class="muted">Tarix bo\\'sh</li>';
 }
 $('#save').onclick=async()=>{
  $('#save').disabled=true;
- const body={enabled:$('#enabled').value==='1',channel:$('#channel').value.trim(),models:$('#models').value.trim(),times:$('#times').value,apiKey:$('#apiKey').value,imageEnabled:$('#imageEnabled').value==='1',imageKey:$('#imageKey').value,deepaiKey:$('#deepaiKey').value};
+ const body={enabled:$('#enabled').value==='1',channel:$('#channel').value.trim(),models:$('#models').value.trim(),times:$('#times').value,apiKey:$('#apiKey').value,imageEnabled:$('#imageEnabled').value==='1',imageKey:$('#imageKey').value,deepaiKey:$('#deepaiKey').value,cfAccountId:$('#cfAccountId').value.trim(),cfKey:$('#cfKey').value};
  const r=await fetch('/api/news',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
  const d=await r.json();$('#save').disabled=false;
- if(!d.ok) alert(d.error||'xato'); else { $('#apiKey').value='';$('#imageKey').value='';$('#deepaiKey').value=''; load(); }
+ if(!d.ok) alert(d.error||'xato'); else { $('#apiKey').value='';$('#imageKey').value='';$('#deepaiKey').value='';$('#cfKey').value=''; load(); }
 };
 $('#dry').onclick=async()=>{
  $('#dry').disabled=true;const st=$('#state');st.textContent='sinov…';st.className='pill';
  const r=await fetch('/api/news/post?dry=1',{method:'POST'});const d=await r.json();
  $('#dry').disabled=false;load();
- $('#log').hidden=false;$('#log').textContent=d.ok?('Model: '+d.model+'\n\n'+d.text):('Xato: '+d.error);
+ $('#log').hidden=false;$('#log').textContent=d.ok?('Model: '+d.model+'\\n\\n'+d.text):('Xato: '+d.error);
 };
 $('#post').onclick=async()=>{
  $('#post').disabled=true;const st=$('#state');st.textContent='yuborilmoqda…';st.className='pill';
  const r=await fetch('/api/news/post',{method:'POST'});const d=await r.json();
  $('#post').disabled=false;load();
- $('#log').hidden=false;$('#log').textContent=d.ok?('Yuborildi:\n\n'+d.text):('Xato: '+d.error);
+ $('#log').hidden=false;$('#log').textContent=d.ok?('Yuborildi:\\n\\n'+d.text):('Xato: '+d.error);
 };
 load();
 </script></body></html>`;
@@ -6618,6 +6678,10 @@ function sanitizeForExport(state) {
   if (s.news && s.news.deepaiKey) {
     s.news.deepaiKey = "";
     removed.push("settings.news.deepaiKey");
+  }
+  if (s.news && s.news.cfKey) {
+    s.news.cfKey = "";
+    removed.push("settings.news.cfKey");
   }
   if (Array.isArray(out.adminUsers)) {
     out.adminUsers = out.adminUsers.map((a) => {
@@ -6807,6 +6871,8 @@ var server = http.createServer((req, res) => {
         if (b.imageEnabled !== void 0) cfg.imageEnabled = !!b.imageEnabled;
         if (b.imageKey) cfg.imageKey = String(b.imageKey).trim();
         if (b.deepaiKey) cfg.deepaiKey = String(b.deepaiKey).trim();
+        if (b.cfAccountId) cfg.cfAccountId = String(b.cfAccountId).trim();
+        if (b.cfKey) cfg.cfKey = String(b.cfKey).trim();
         cfg.lastError = "";
         save();
         res.writeHead(200, { "content-type": "application/json" });
@@ -6827,11 +6893,15 @@ var server = http.createServer((req, res) => {
       imageModel: NEWS_IMAGE_MODEL,
       imageProvider: NEWS_IMAGE_PROVIDER,
       imageFallbackProvider: DEEPAI_IMAGE_MODEL,
-      imageProviders: [NEWS_IMAGE_PROVIDER, DEEPAI_IMAGE_MODEL],
+      imageProviders: [NEWS_IMAGE_PROVIDER, DEEPAI_IMAGE_MODEL, CF_IMAGE_MODEL],
+      imageThirdProvider: CF_IMAGE_MODEL,
       hasImageKey: !!newsImageKey(cfg),
       imageKeySource: process.env.HF_API_KEY ? "env" : cfg.imageKey ? "panel" : "yo'q",
       hasDeepaiKey: !!newsDeepaiKey(cfg),
       deepaiKeySource: process.env.DEEPAI_API_KEY ? "env" : cfg.deepaiKey ? "panel" : "yo'q",
+      cfAccountId: newsCfAccount(cfg),
+      hasCfKey: !!newsCfKey(cfg),
+      cfKeySource: process.env.CF_API_KEY ? "env" : cfg.cfKey ? "panel" : "yo'q",
       lastImageStatus: cfg.lastImageStatus || "",
       lastImageError: cfg.lastImageError || "",
       lastPostAt: cfg.lastPostAt,
