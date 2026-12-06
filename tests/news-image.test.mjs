@@ -68,6 +68,7 @@ let cfCalls = 0;
 let sdxlFail = false;
 let deepaiFail = false;
 let cfFail = false;
+let geminiFail = false;
 // Cloudflare javobi base64 JPEG bo'ladi; mazmuni muhim emas, hajmi yetarli.
 const CF_JPEG_B64 = Buffer.alloc(3000, 7).toString("base64");
 
@@ -90,11 +91,20 @@ const upstream = http.createServer((req, res) => {
       res.writeHead(200, { "content-type": "text/plain" });
       return res.end("ok");
     }
+    if (req.url.startsWith("/__gemini-fail")) {
+      geminiFail = true;
+      res.writeHead(200, { "content-type": "text/plain" });
+      return res.end("ok");
+    }
     if (req.url.startsWith("/rss/search")) {
       res.writeHead(200, { "content-type": "application/xml" });
       return res.end(RSS);
     }
     if (req.url.includes(":generateContent")) {
+      if (geminiFail) {
+        res.writeHead(500, { "content-type": "application/json" });
+        return res.end(JSON.stringify({ error: { code: 500, message: "internal", status: "INTERNAL" } }));
+      }
       res.writeHead(200, { "content-type": "application/json" });
       return res.end(JSON.stringify({ candidates: [{ content: { parts: [{ text: ARTICLE }] } }] }));
     }
@@ -158,6 +168,7 @@ srv = spawn("node", ["server.js"], {
     KEEP_ALIVE: "0",
     ADMIN_LOCK_CONFIRM_SEC: "0",
     GEMINI_API_KEY: "test-gemini-key",
+    ADMIN_IDS: "9101",
     GEMINI_BASE: `http://127.0.0.1:${UP}`,
     NEWS_RSS_BASE: `http://127.0.0.1:${UP}`,
     HF_API_KEY: "test-hf-key",
@@ -252,6 +263,15 @@ async function main() {
   check("rasm — SDXL generatsiyasi (URL)", photos.length === 1 && photos[0].photo === SDXL_URL,
     photos.length ? String(photos[0].photo) : "yo'q");
   check("SDXL faqat bir marta chaqirildi", hfCalls === 1, String(hfCalls));
+  const photo0 = photos[0] || {};
+  const kbBtns = (photo0.kb && photo0.kb.inline_keyboard && photo0.kb.inline_keyboard[0]) || [];
+  check("postda 'Manba' tugmasi RSS havolasi bilan",
+    kbBtns.some((b) => b.text === "📖 Manba" && b.url === "https://example.com/a"), JSON.stringify(kbBtns));
+  check("postda kanalga obuna tugmasi bor",
+    kbBtns.some((b) => b.text === "📢 Kanalga obuna" && b.url === "https://t.me/Dunyo_Yangiliklari_Texno"), JSON.stringify(kbBtns));
+  check("captionda kanal imzosi bor", /t\.me\/Dunyo_Yangiliklari_Texno/.test(String(photo0.text || "")),
+    String(photo0.text || "").slice(-90));
+  check("caption 1024 belgidan oshmaydi", String(photo0.text || "").length <= 1024, String(String(photo0.text || "").length));
   check("SDXL ishlaganda DeepAI chaqirilmadi", deepaiCalls === 0, String(deepaiCalls));
   check("SDXL ishlaganda Cloudflare chaqirilmadi", cfCalls === 0, String(cfCalls));
 
@@ -353,6 +373,16 @@ async function main() {
   check("panel xatoni uchala provayder bilan ko'rsatadi",
     st5.json.lastImageStatus === "xato" && /SDXL/.test(st5.json.lastImageError) && /DeepAI/.test(st5.json.lastImageError) && /Cloudflare/.test(st5.json.lastImageError),
     JSON.stringify({ lastImageStatus: st5.json.lastImageStatus, lastImageError: st5.json.lastImageError }));
+
+  /* ---------- H. Matn generatsiyasi yiqilsa — admin xabardor bo'ladi ---------- */
+  await toggle("/__gemini-fail");
+  const failPost = await api("/api/news/post", { method: "POST" });
+  check("barcha modellar yiqilganda post yuborilmaydi",
+    failPost.status === 502 && failPost.json.ok === false, failPost.text.slice(0, 200));
+  const adminMsgs = outLines().filter((r) => String(r.chat) === "9101" && r.method === "sendMessage");
+  check("admin Telegram orqali xabardor qilindi",
+    adminMsgs.length === 1 && /post yuborilmadi/i.test(String(adminMsgs[0].text || "")),
+    JSON.stringify(adminMsgs.slice(0, 2)));
 
   await finish();
 }

@@ -6275,19 +6275,21 @@ async function newsMakeImage(cfg, parsed) {
   return { image: null, provider: "", errors };
 }
 // sendPhoto: havola bo'lsa URL bilan, baytlar bo'lsa multipart yuklash bilan.
-async function newsSendPhoto(chatId, image, caption, parseMode) {
+async function newsSendPhoto(chatId, image, caption, parseMode, replyMarkup) {
   if (!image) return { ok: false, description: "rasm yo'q" };
   if (typeof image === "string") image = { url: image };
   if (image.url) {
     const params = { chat_id: chatId, photo: image.url };
     if (caption) params.caption = caption.slice(0, 1024);
     if (parseMode) params.parse_mode = parseMode;
+    if (replyMarkup) params.reply_markup = replyMarkup;
     return newsTg("sendPhoto", params, 60e3);
   }
   const form = new FormData();
   form.append("chat_id", String(chatId));
   if (caption) form.append("caption", caption.slice(0, 1024));
   if (parseMode) form.append("parse_mode", parseMode);
+  if (replyMarkup) form.append("reply_markup", JSON.stringify(replyMarkup));
   form.append("photo", new Blob([image.buffer], { type: image.type || "image/jpeg" }), "news.jpg");
   try {
     const r = await fetch(`${API}/bot${NEWS_TOKEN}/sendPhoto`, { method: "POST", body: form, signal: AbortSignal.timeout(60e3) });
@@ -6374,6 +6376,7 @@ async function newsGenerate(cfg) {
     `MATN:\n<1-abzats: 1-2 gap>\n\n<2-abzats: 1-2 gap>\n\n<3-abzats: 1-2 gap>\n\n` +
     `TEGLAR: #Tag1 #Tag2 #Tag3 #Tag4\n` +
     `MANBA: <yuqoridagi ro'yxatdagi raqam>` +
+    `\n\nMuhim: butun MATN (sarlavha va hashtaglardan tashqari) 450-650 belgidan oshmasin — rasm izohiga sig'sin.` +
     `\n\nQoidalar: abzatslar orasida bo'sh qator bo'lsin, har abzats oddiy matn (markdown yo'q), ` +
     `hashtag 3-5 ta, sarlavhada bitta emoji, matnda 1-2 emoji yetarli.`;
   const errors = [];
@@ -6399,7 +6402,7 @@ async function newsGenerate(cfg) {
   }
   throw new Error(`Barcha modellar ishlamadi: ${errors.slice(0, 3).join(" | ")}`);
 }
-async function newsPublish(trigger, dry) {
+async function newsPublish(trigger, dry, retried) {
   const cfg = newsCfg();
   cfg.lastStatus = "yaratilmoqda";
   try {
@@ -6432,11 +6435,16 @@ async function newsPublish(trigger, dry) {
       const fallback = (mu && mu[1].trim()) || newsImageFor(parsed);
       image = fallback ? { url: fallback } : null;
     }
-    const html = newsCaption(parsed);
+    // Manba havolasi: model tanlagan RSS sarlavha (MANBA: N) linki.
+    const heads = gen.heads || [];
+    const srcIdx = Math.max(0, (parsed.srcIdx || 1) - 1);
+    const srcLink = String((heads[srcIdx] || {}).link || "").trim();
+    const html = newsCaption(parsed, { channel: cfg.channel });
+    const markup = newsButtons(srcLink, cfg.channel);
     let sent;
     if (image) {
-      sent = await newsSendPhoto(cfg.channel, image, html, "HTML");
-      if (!sent.ok) sent = await newsTg("sendMessage", { chat_id: cfg.channel, text: html.slice(0, 4096), parse_mode: "HTML" });
+      sent = await newsSendPhoto(cfg.channel, image, html, "HTML", markup);
+      if (!sent.ok) sent = await newsTg("sendMessage", { chat_id: cfg.channel, text: html.slice(0, 4096), parse_mode: "HTML", ...(markup ? { reply_markup: markup } : {}) });
     } else {
       sent = await newsTg("sendMessage", { chat_id: cfg.channel, text: html.slice(0, 4096), parse_mode: "HTML" });
     }
@@ -6444,8 +6452,8 @@ async function newsPublish(trigger, dry) {
     if (!sent.ok && /can't parse entities|unsupported start tag|Unclosed/i.test(sent.description || "")) {
       const plain = newsStripTags(html);
       sent = image
-        ? await newsSendPhoto(cfg.channel, image, plain, "")
-        : await newsTg("sendMessage", { chat_id: cfg.channel, text: plain.slice(0, 4096) });
+        ? await newsSendPhoto(cfg.channel, image, plain, "", markup)
+        : await newsTg("sendMessage", { chat_id: cfg.channel, text: plain.slice(0, 4096), ...(markup ? { reply_markup: markup } : {}) });
     }
     if (!sent.ok) throw new Error(sent.description || "Telegram xatosi");
     const stamp = uzbNow();
@@ -6462,6 +6470,12 @@ async function newsPublish(trigger, dry) {
     cfg.lastError = e.message;
     save();
     console.error("News bot xatosi:", e.message);
+    // Jim qolmasin: adminlarga xabar + jadval posti uchun bir marta qayta urinish.
+    await newsAlertAdmins("⚠️ Yangiliklar boti: post yuborilmadi\n" + e.message);
+    if (!IS_TEST_ENV && !dry && !retried && (trigger || "jadval") === "jadval") {
+      const t = setTimeout(() => { newsPublish("qayta-urinish", false, true); }, 5 * 60e3);
+      if (t.unref) t.unref();
+    }
     return { ok: false, error: e.message };
   }
 }
@@ -6469,17 +6483,48 @@ async function newsPublish(trigger, dry) {
 // Avval HTML belgilari qochiriladi, keyin qalinlashtirish qo'llanadi — shunda
 // matndagi < & > belgilari parse xatosiga sabab bo'lmaydi.
 // Post matni: sarlavha (qalin) + 3 abzats + hashtaglar. Telegram caption ≤1024.
-function newsCaption(parsed) {
+// Post oxiridagi inline tugmalar: manba maqola va kanalga obuna.
+// Havola faqat http(s) bo'lsa qo'shiladi (Telegram boshqa sxemani rad etadi).
+function newsButtons(srcLink, channel) {
+  const row = [];
+  const link = String(srcLink || "").trim();
+  if (/^https?:\/\/[^\s]+$/i.test(link)) row.push({ text: "📖 Manba", url: link });
+  const ch = String(channel || "").trim();
+  if (/^@[A-Za-z0-9_]{4,}$/.test(ch)) row.push({ text: "📢 Kanalga obuna", url: "https://t.me/" + ch.slice(1) });
+  return row.length ? { inline_keyboard: [row] } : null;
+}
+// Post yiqilganda adminlarga darhol xabar (jim qolmasin).
+async function newsAlertAdmins(text) {
+  const ids = String(process.env.ADMIN_IDS || "").split(/[,;\s]+/).map((x) => x.trim()).filter((x) => /^\d{4,}$/.test(x));
+  for (const id of ids.slice(0, 5)) {
+    try {
+      await newsTg("sendMessage", { chat_id: id, text: String(text || "").slice(0, 900) }, 15e3);
+    } catch (e) {
+      console.error("News bot: admin xabari ketmadi ->", e.message);
+    }
+  }
+}
+// Post matni: sarlavha (qalin) + abzatslar + hashtaglar + kanal imzosi.
+// Telegram rasm izohi 1024 belgi — shuning uchun chegaradan oshsa oxirgi
+// abzats(lar) qisqartiriladi va buni `…` bilan ko'rsatamiz (jim yo'qotish yo'q).
+function newsCaption(parsed, opts) {
+  const o = opts || {};
   const title = parsed.title ? `<b>${esc(parsed.title)}</b>` : "";
   const tags = (parsed.tags || []).join(" ");
-  let paras = (parsed.paragraphs || []).slice();
-  const build = () => [title, paras.map((p) => esc(p)).join("\n\n"), tags].filter(Boolean).join("\n\n");
-  let out = build();
-  while (out.length > 1000 && paras.length > 1) {
-    paras.pop();
-    out = build();
+  const ch = String(o.channel || "").trim();
+  const footer = /^@[A-Za-z0-9_]{4,}$/.test(ch) ? `<a href="https://t.me/${ch.slice(1)}">${esc(ch)}</a>` : "";
+  const paras = (parsed.paragraphs || []).map((p) => newsToHtml(p));
+  const build = (keep) => {
+    const list = paras.slice(0, keep).map((p, i) => (keep < paras.length && i === keep - 1 ? p + " …" : p));
+    return [title, list.join("\n\n"), tags, footer].filter(Boolean).join("\n\n");
+  };
+  let keep = paras.length;
+  let out = build(keep);
+  while (out.length > 1024 && keep > 1) {
+    keep--;
+    out = build(keep);
   }
-  if (out.length > 1000) out = out.slice(0, 995).trimEnd() + "…";
+  if (out.length > 1024) out = out.slice(0, 1019).trimEnd() + "…";
   return out;
 }
 function newsToHtml(text) {
