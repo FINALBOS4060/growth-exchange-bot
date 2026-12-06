@@ -6227,7 +6227,8 @@ async function newsCloudflareImage(cfg, parsed) {
   const r = await fetch(url, {
     method: "POST",
     headers: { authorization: "Bearer " + key, "content-type": "application/json", accept: "application/json" },
-    body: JSON.stringify({ prompt: newsImagePrompt(parsed), seed: 1 + Math.floor(Math.random() * 999999) }),
+    // flux-1-schnell `seed`ni qabul qilmaydi (400) — faqat prompt yuboriladi.
+    body: JSON.stringify({ prompt: newsImagePrompt(parsed) }),
     signal: AbortSignal.timeout(120e3)
   });
   const type = String(r.headers.get("content-type") || "");
