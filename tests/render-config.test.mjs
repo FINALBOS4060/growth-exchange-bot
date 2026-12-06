@@ -62,7 +62,7 @@ const optional = new Set([
   "BOT_START_RETRY_SEC", "NEWS_RSS_QUERY", "ADMIN_EMAIL", "APP_URL", "RENDER_EXTERNAL_URL",
   "KEEP_ALIVE_SEC",
   // Test/mock uchun manzil almashtirish (productionda standart qiymatlar).
-  "HF_IMAGE_URL", "GEMINI_BASE", "NEWS_RSS_BASE",
+  "HF_IMAGE_URL", "DEEPAI_IMAGE_URL", "GEMINI_BASE", "NEWS_RSS_BASE",
   // Rejim bayroqlari: `APP_ENV=test` faqat testda; `RENDER`/`ALWAYSDATA_ENTRY`
   // platforma o'zi qo'yadi; `ALLOW_NEWS_SCHEDULER` — ixtiyoriy (lokalda news
   // jadvalini qo'lda yoqish uchun). Productionda yaml'da ko'rsatish shart emas.

@@ -161,6 +161,7 @@ baza bo'sh bo'lsa, fayl avtomatik import qilinadi. (Yoki `psql` bilan to'g'ridan
 | `NEWS_BOT_TOKEN` | yangiliklar boti uchun | `@Dunyo_Yangiliklari_Texno_bot` tokeni |
 | `GEMINI_API_KEY` | yangiliklar boti uchun | Post yaratish kaliti (`/news`da ham kiritiladi) |
 | `HF_API_KEY` | yangiliklar boti uchun | Hugging Face tokeni — postga SDXL rasm yaratadi (`/news`da ham kiritiladi) |
+| `DEEPAI_API_KEY` | yo'q | DeepAI kaliti — SDXL ishlamasa zaxira rasm (`/news`da ham kiritiladi) |
 | `NEWS_RSS_QUERY` | yo'q | Yangilik mavzusi (standart `technology`) |
 | `PORT`, `IP` | yo'q | Render o'zi beradi |
 

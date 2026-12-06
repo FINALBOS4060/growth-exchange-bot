@@ -45,6 +45,9 @@ services:
         sync: false
       - key: HF_API_KEY
         sync: false
+      # DeepAI kaliti — SDXL ishlamasa zaxira rasm yaratadi
+      - key: DEEPAI_API_KEY
+        sync: false
       # ASOSIY servisdagi DATABASE_URL nusxasi (boshqa baza bo'lmasin!).
       - key: DATABASE_URL
         sync: false
